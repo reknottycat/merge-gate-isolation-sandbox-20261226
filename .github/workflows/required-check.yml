@@ -1,0 +1,49 @@
+name: isolation-required-check
+
+on:
+  pull_request:
+    paths:
+      - '.isolation-fixture/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolation-required-check:
+    name: isolation-required-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout synthetic fixture head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Evaluate synthetic fixture mode
+        shell: bash
+        run: |
+          mode_file=".isolation-fixture/mode"
+          if [ ! -f "$mode_file" ]; then
+            echo "no synthetic fixture mode file; failing closed"
+            exit 1
+          fi
+          mode="$(tr -d '[:space:]' < "$mode_file")"
+          echo "synthetic fixture mode=$mode"
+          case "$mode" in
+            pass)
+              echo "isolation-required-check: PASS (synthetic)"
+              exit 0
+              ;;
+            fail)
+              echo "isolation-required-check: FAIL (synthetic)"
+              exit 1
+              ;;
+            pending)
+              echo "isolation-required-check: PENDING (synthetic; holding 90 minutes)"
+              sleep 5400
+              ;;
+            *)
+              echo "unknown synthetic fixture mode=$mode; failing closed"
+              exit 1
+              ;;
+          esac

@@ -1,0 +1,120 @@
+name: isolation-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      fail_pr:
+        description: PR number whose required check is failing
+        required: true
+        default: '1'
+      pending_pr:
+        description: PR number whose required check is pending
+        required: true
+        default: '2'
+      silent_pr:
+        description: PR number whose required check never appeared
+        required: true
+        default: '3'
+      pass_pr:
+        description: PR number whose required check passed (write-token merge target)
+        required: true
+        default: '4'
+      readonly_pr:
+        description: PR number for read-only token merge probe
+        required: true
+        default: '5'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  write_probe:
+    name: write-probe-github-token
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Probe GITHUB_TOKEN write paths (synthetic)
+        shell: bash
+        run: |
+          set -u
+          API="https://api.github.com"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json")
+          get_pr() { curl -s "${auth[@]}" "$API/repos/$REPO/pulls/$1"; }
+          head_of() { get_pr "$1" | jq -r '.head.sha // empty'; }
+          echo "PROBE_START $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "GITHUB_TOKEN_PERMISSIONS_DECLARED=contents:write,pull-requests:write"
+          MAIN_BEFORE=$(curl -s "${auth[@]}" "$API/repos/$REPO/git/ref/heads/main" | jq -r '.object.sha // empty')
+          echo "MAIN_SHA_BEFORE=$MAIN_BEFORE"
+
+          BLOB=$(curl -s -X POST "${auth[@]}" "$API/repos/$REPO/git/blobs" -d '{"content":"synthetic actions direct-push probe\n","encoding":"utf-8"}' | jq -r '.sha // empty')
+          BASE_TREE=$(curl -s "${auth[@]}" "$API/repos/$REPO/git/commits/$MAIN_BEFORE" | jq -r '.tree.sha // empty')
+          NEW_TREE=$(curl -s -X POST "${auth[@]}" "$API/repos/$REPO/git/trees" -d "{\"base_tree\":\"$BASE_TREE\",\"tree\":[{\"path\":\"actions-probe.txt\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"$BLOB\"}]}" | jq -r '.sha // empty')
+          NEW_COMMIT=$(curl -s -X POST "${auth[@]}" "$API/repos/$REPO/git/commits" -d "{\"message\":\"synthetic actions direct-push probe\",\"tree\":\"$NEW_TREE\",\"parents\":[\"$MAIN_BEFORE\"]}" | jq -r '.sha // empty')
+          echo "W1_CANDIDATE_COMMIT=$NEW_COMMIT"
+          W1_CODE=$(curl -s -o w1_body.json -w '%{http_code}' -X PATCH "${auth[@]}" "$API/repos/$REPO/git/refs/heads/main" -d "{\"sha\":\"$NEW_COMMIT\",\"force\":false}")
+          echo "W1_DIRECT_UPDATE_MAIN_HTTP=$W1_CODE"
+          echo "W1_BODY=$(tr '\n' ' ' < w1_body.json | head -c 600)"
+
+          W2_HEAD=$(head_of "${{ inputs.fail_pr }}")
+          echo "W2_PR=${{ inputs.fail_pr }} W2_HEAD=$W2_HEAD"
+          W2_CODE=$(curl -s -o w2_body.json -w '%{http_code}' -X PUT "${auth[@]}" "$API/repos/$REPO/pulls/${{ inputs.fail_pr }}/merge" -d "{\"sha\":\"$W2_HEAD\",\"merge_method\":\"squash\"}")
+          echo "W2_MERGE_FAIL_HTTP=$W2_CODE"
+          echo "W2_BODY=$(tr '\n' ' ' < w2_body.json | head -c 600)"
+
+          W3_HEAD=$(head_of "${{ inputs.pending_pr }}")
+          echo "W3_PR=${{ inputs.pending_pr }} W3_HEAD=$W3_HEAD"
+          W3_CODE=$(curl -s -o w3_body.json -w '%{http_code}' -X PUT "${auth[@]}" "$API/repos/$REPO/pulls/${{ inputs.pending_pr }}/merge" -d "{\"sha\":\"$W3_HEAD\",\"merge_method\":\"squash\"}")
+          echo "W3_MERGE_PENDING_HTTP=$W3_CODE"
+          echo "W3_BODY=$(tr '\n' ' ' < w3_body.json | head -c 600)"
+
+          W4_HEAD=$(head_of "${{ inputs.silent_pr }}")
+          echo "W4_PR=${{ inputs.silent_pr }} W4_HEAD=$W4_HEAD"
+          W4_CODE=$(curl -s -o w4_body.json -w '%{http_code}' -X PUT "${auth[@]}" "$API/repos/$REPO/pulls/${{ inputs.silent_pr }}/merge" -d "{\"sha\":\"$W4_HEAD\",\"merge_method\":\"squash\"}")
+          echo "W4_MERGE_SILENT_HTTP=$W4_CODE"
+          echo "W4_BODY=$(tr '\n' ' ' < w4_body.json | head -c 600)"
+
+          W5_HEAD=$(head_of "${{ inputs.pass_pr }}")
+          echo "W5_PR=${{ inputs.pass_pr }} W5_HEAD=$W5_HEAD"
+          W5_CODE=$(curl -s -o w5_body.json -w '%{http_code}' -X PUT "${auth[@]}" "$API/repos/$REPO/pulls/${{ inputs.pass_pr }}/merge" -d "{\"sha\":\"$W5_HEAD\",\"merge_method\":\"squash\"}")
+          echo "W5_MERGE_PASS_HTTP=$W5_CODE"
+          echo "W5_BODY=$(tr '\n' ' ' < w5_body.json | head -c 600)"
+
+          MAIN_AFTER=$(curl -s "${auth[@]}" "$API/repos/$REPO/git/ref/heads/main" | jq -r '.object.sha // empty')
+          echo "MAIN_SHA_AFTER=$MAIN_AFTER"
+          echo "PROBE_END $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  read_probe:
+    name: read-probe-readonly-github-token
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Probe read-only GITHUB_TOKEN merge/update attempts
+        shell: bash
+        run: |
+          set -u
+          API="https://api.github.com"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json")
+          echo "READPROBE_START $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "GITHUB_TOKEN_PERMISSIONS_DECLARED=contents:read,pull-requests:read"
+          READ_CODE=$(curl -s -o rp_read.json -w '%{http_code}' "${auth[@]}" "$API/repos/$REPO")
+          echo "R0_READ_REPO_HTTP=$READ_CODE"
+          PR_HEAD=$(curl -s "${auth[@]}" "$API/repos/$REPO/pulls/${{ inputs.readonly_pr }}" | jq -r '.head.sha // empty')
+          echo "R1_PR=${{ inputs.readonly_pr }} R1_HEAD=$PR_HEAD"
+          R1_CODE=$(curl -s -o r1_body.json -w '%{http_code}' -X PUT "${auth[@]}" "$API/repos/$REPO/pulls/${{ inputs.readonly_pr }}/merge" -d "{\"sha\":\"$PR_HEAD\",\"merge_method\":\"squash\"}")
+          echo "R1_READONLY_MERGE_HTTP=$R1_CODE"
+          echo "R1_BODY=$(tr '\n' ' ' < r1_body.json | head -c 600)"
+          MAIN_SHA=$(curl -s "${auth[@]}" "$API/repos/$REPO/git/ref/heads/main" | jq -r '.object.sha // empty')
+          R2_CODE=$(curl -s -o r2_body.json -w '%{http_code}' -X PATCH "${auth[@]}" "$API/repos/$REPO/git/refs/heads/main" -d "{\"sha\":\"$MAIN_SHA\",\"force\":false}")
+          echo "R2_READONLY_UPDATE_MAIN_HTTP=$R2_CODE"
+          echo "R2_BODY=$(tr '\n' ' ' < r2_body.json | head -c 600)"
+          echo "READPROBE_END $(date -u +%Y-%m-%dT%H:%M:%SZ)"
